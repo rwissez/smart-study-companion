@@ -46,6 +46,153 @@ npm run dev
 - 接口文档：<http://127.0.0.1:8000/api/docs>
 - 前端接口清单（已冻结）：[docs/api-surface.md](docs/api-surface.md)
 
+## 技术架构（答辩速查）
+
+这一节给答辩准备用，按“请求从哪里进、数据在哪里落、结论怎么核”三条线说明。更完整的设计依据见 `docs/formal-design/` 和 `docs/交付/设计方案_v2.0.pdf`。
+
+### 1. 分层与模块边界
+
+```text
+React/TypeScript 前端
+        ↓ HTTP / SSE
+FastAPI 路由层（api/）
+        ↓
+业务模块（knowledge / analysis / recommendation / exports）
+        ↓
+SQLAlchemy + SQLite（db/、migrations/）
+        ↑
+后台任务 worker（jobs/）与 Agent 工具（agent/）
+```
+
+- `src/study_companion/api/`：路由、会话、权限、错误包络、幂等。
+- `src/study_companion/knowledge/`：A 模块，课程知识、教材文本层、关系与审核。
+- `src/study_companion/analysis/`：B 模块，清洗、指标、评分、诊断、班级汇总。
+- `src/study_companion/recommendation/`：C 模块，策略、任务组、微课堂、审核发布。
+- `src/study_companion/agent/`：受控工具循环、事实校验、提示词任务。
+- `src/study_companion/exports/`：冻结版本、依赖闭包、ZIP 组装与校验。
+- `src/study_companion/pipeline.py`：把 A/B/C 的结果写成正式版本并发布。
+- `src/study_companion/contracts/`：跨模块 DTO 与 Schema。
+
+核心原则是单向依赖：A 不读 B，B 不读 C，C 只读 A/B 的正式版本；Agent 不复制业务判断，只通过工具访问业务入口。
+
+### 2. A/B/C/Agent 各自负责什么
+
+| 模块 | 输入 | 核心工作 | 输出 |
+|---|---|---|---|
+| A 课程知识 | 课程要求 CSV、题目与材料、教材 PDF | 范围计划、文本切片、知识点候选、关系、题目与评分点对齐、独立复核 | `knowledge` 正式版本、候选审核队列 |
+| B 学情分析 | A 正式版本、作答记录、评分点 | 清洗、分子分母、掌握状态、错因诊断、班级汇总 | `student_analysis`、`class_analysis` 正式版本 |
+| C 学习方案 | B 正式版本、A 知识点与材料 | 六类策略、任务组、活动、微课堂、审核发布 | `plan`、`lesson` 正式版本 |
+| Agent | 用户问题、当前会话、受控工具 | 任务路由、工具调用、事实校验、候选准备 | 回答、trace、待确认候选；不直接发布 |
+
+答辩时可以用一句话概括：
+
+> A 决定“教什么”，B 决定“学生现在怎样”，C 决定“下一步怎么教”，Agent 负责把问题接到这几层正式结果上。
+
+### 3. 导入与四步任务链
+
+导入入口是 `POST /api/v1/imports`：
+
+1. `api/routes/imports.py` 接收 `files` 和 `metadata`，按表头/工作表识别六张逻辑表。
+2. `library/imports.py` 建导入记录、暂存文件、做缺失与重复检查，需要时返回 `needs_confirmation`。
+3. 确认后 `_materialize` 建数据集、目录和快照，并调用 `pipeline.enqueue_after_import`。
+4. 后台 `import_process` 按依赖执行 `load → knowledge → analysis → plans`。
+
+三个容易问的点：
+
+- 导入确认回执保留 `job_id`，前端才能直接跳到任务进度；这个字段在 `confirm_import` 返回前被保留。
+- 任务状态分三层：执行状态（queued/running/succeeded/failed）、审核状态（draft/needs_review/validated/rejected）、发布状态（unpublished/published/superseded）。
+- 任务成功不等于审核通过，也不等于学生可见；正式读取只走 `formal_heads`。
+
+### 4. 版本、证据与导出闭包
+
+正式结果不是“一张会变的表”，而是：
+
+- `versions`：不可变版本和 payload/hash。
+- `formal_heads`：当前正式指针。
+- `publications`：发布记录。
+- `artifact_edges`：带角色的依赖边。
+- `evidence_index`：证据引用索引。
+
+发布使用条件更新，版本/代次不匹配就回滚冲突，避免两个任务互相覆盖。
+
+导出不是把数据库表直接打包：
+
+1. 冻结本次运行、节点、案例学生和版本。
+2. 计算依赖闭包：方案带学情版本，班级带成员版本，微课堂带正文版本。
+3. 读取冻结版本，组装 JSON/CSV。
+4. 回读校验文件哈希、JSON 解析、记录引用和 ZIP 完整性。
+5. 缺任何必需版本就返回 422，不生成半包。
+
+对应代码主要在 `exports/service.py`，接口在 `api/routes/exports.py`。
+
+### 5. 规则与模型怎么协作
+
+当前实现不是“让模型自由发挥”，而是把任务拆成“规则定值、模型释义、独立复核”：
+
+- 分数、分母、掌握状态、发布状态由规则计算。
+- 模型只输出结构化草稿，例如错因解释、教材候选、方案复核、微课堂正文。
+- 草稿要过 schema、引用存在性、范围、数学/答案保护检查；失败时保留规则结果并标真实生成方式。
+- 模型调用有任务预算和超时，超预算或模型不可用时退回规则，不伪造模型输出。
+
+模型配置和外部授权：
+
+- `MODEL_PROVIDER`、`MODEL_BASE_URL`、`MODEL_NAME`、`MODEL_API_KEY` 在 `.env` 或教师端“模型与外发授权”里配置。
+- 远端模型必须显式开启 `ALLOW_EXTERNAL_MODEL_INPUT=true`；本地 loopback 模型不需要。
+- 业务任务声明可外发，但 `ModelService` 仍会检查全局授权；未授权时返回 `MODEL_EXTERNAL_NOT_ALLOWED`，不会静默外发。
+- 模型失败会在任务/限制里留下原因，不能把失败说成成功。
+
+对应代码：`model_service.py`、`agent/`、`knowledge/*_model.py`、`analysis/diagnosis_model.py`、`recommendation/*_model.py`。
+
+### 6. 当前最终口径
+
+以 `docs/交付/湛知成果包_最终版.zip` 的最终快照为准：
+
+| 项目 | 数值 |
+|---|---:|
+| 成果包 | 805,265 字节，16 个文件 |
+| 学生 / 班级 | 40 名学生、2 个班 |
+| 候选知识点 | 237 个（19 validated、218 needs_review） |
+| 知识关系 | 12 条 |
+| 材料标注 | 57 条 |
+| 学生学情 | 80 份当前结果 |
+| 班级分析 | 4 份（DC01、DC02 × N01、N02） |
+| 方案 | 80 份当前方案、160 个版本、159 个任务组 |
+| 微课堂 | 159 份（6 份 model、153 份 rule） |
+| 证据 | 799 条，记录引用缺失 0 |
+| 自动化测试 | 后端 841 条、前端 82 条 |
+
+口径说明：
+
+- 237 是候选知识点，不等于 237 个已正式通过；正式方案只使用 validated 或教师确认的知识点。
+- 364 条诊断中 11 条带模型解释；159 份微课堂中 6 份模型正文，其余为规则模板。
+- 答辩时不要把“候选”“待审核”“规则生成”混成“全部正式/全部模型”。
+
+### 7. 答辩常见问题简答
+
+**为什么不全交给模型？**
+
+因为分数、分母、掌握状态和发布状态必须可复现；模型负责语义解释，产物还要独立复核。只靠模型会失去稳定基线。
+
+**怎么防止模型乱说？**
+
+模型只读工具返回的正式版本；输出过 schema、引用、范围、答案保护检查；数字来自工具结果，不能自己改；失败保留限制。
+
+**为什么知识审核还有待审核？**
+
+教材候选先进入教师审核队列，通过后才进入正式知识。237 个是候选，19 个通过复核，218 个待教师确认；这是有意设计，不是静默发布。
+
+**怎么证明结论可追溯？**
+
+每个结论有 metric/finding/record 的 evidence_ref，版本和依赖边写入数据库；导出把依赖闭包一起打包，缺环就 422。
+
+**独立评测怎么准备？**
+
+用六张 CSV 建独立 family，模型和教材 PDF 可选；小样本下会更多出现“证据不足”，系统应明确写限制，而不是硬下结论。
+
+**系统边界是什么？**
+
+本机双端 Web、SQLite、单进程 worker；不是多租户 SaaS，不做账号体系、分布式云部署和模型训练。
+
 ## 当前实现状态（如实）
 
 | 能力 | 状态 | 说明 |
